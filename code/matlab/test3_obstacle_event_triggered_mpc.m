@@ -23,7 +23,7 @@ obsDistM = 2.06; prevObsDist = 2.06; vObsApproach = 0.0;
 bufV = zeros(5, 1); bufW = zeros(5, 1);
 bufStep = 1; stepsSinceSolve = 5;
 solveCount = 0; ctrlSteps = 0;
-chosenManeuver = 1;
+chosenManeuver = 1; lockedSide = 0;
 safetyStopped = false; wasInObsZone = false;
 prevTrigErr = 0.0;
 
@@ -112,6 +112,7 @@ try
         % 2. Event-Trigger Checks (CEP Section A.2)
         inObsZone      = (obsDistM < cfg.dDetect);
         obsJustEntered = (inObsZone && ~wasInObsZone);
+        if ~inObsZone, lockedSide = 0; end
         wasInObsZone   = inObsZone;
 
         errTriggered = (ctErr > cfg.eThresh) && ((prevTrigErr <= cfg.eThresh) || (ctErr > prevTrigErr + 0.04));
@@ -120,13 +121,18 @@ try
         triggerMPC = (ctrlSteps == 1) || ...
                      errTriggered || ...
                      obsJustEntered || ...
-                     (inObsZone && stepsSinceSolve >= 2) || ...
+                     (inObsZone && chosenManeuver <= 2 && stepsSinceSolve >= 2) || ...
                      (stepsSinceSolve >= 5) || ...
                      resumedFromStop;
 
         if triggerMPC
             [bufV, bufW, chosenManeuver] = WareGuardHW.activePredictiveMPC( ...
-                rx, ry, rTheta, vPP, wPP, obsDistM, vObsApproach, inObsZone, cfg);
+                rx, ry, rTheta, vPP, wPP, obsDistM, vObsApproach, inObsZone, lockedSide, cfg);
+            if inObsZone && lockedSide == 0
+                if chosenManeuver == 3 || chosenManeuver == 5, lockedSide = 1;
+                elseif chosenManeuver == 4 || chosenManeuver == 6, lockedSide = -1;
+                end
+            end
             bufStep         = 1;
             stepsSinceSolve = 1;
             solveCount      = solveCount + 1;

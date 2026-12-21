@@ -70,3 +70,7 @@ cookies.txt
 *.tmp
 *.bak
 *.cache
+
+# ── Final CEP Report (kept local until final media/edits) ───────────────────
+docs/*_Report.docx
+docs/*_Report.pdf

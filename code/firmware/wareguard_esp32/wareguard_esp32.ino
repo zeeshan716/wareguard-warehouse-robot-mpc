@@ -153,12 +153,12 @@ void getSideEncoders(long &encL, long &encR) {
 void driveWheelPair(int pinFwd, int pinRev, float pwmSigned) {
   int pwm = (int)round(fabs(pwmSigned));
   if (pwm > 255) pwm = 255;
-  if (pwm < 15) {
+  if (pwm < 10) {
     analogWrite(pinFwd, 0);
     analogWrite(pinRev, 0);
     return;
   }
-  if (pwm < 55) pwm = 55; // Overcome DC gearbox static friction at low speeds
+  if (pwm < 78) pwm = 78; // Smooth floor-rolling minimum without bang-bang 0-cutouts
   if (pwmSigned >= 0.0f) {
     analogWrite(pinFwd, pwm);
     analogWrite(pinRev, 0);
@@ -255,13 +255,26 @@ void setup() {
   }
   lastImuUs = micros();
 
-  // Wi-Fi Connection
+  // Wi-Fi Connection (clean reset + disable modem sleep for low-latency UDP)
+  WiFi.persistent(false);
+  WiFi.disconnect(true);
+  delay(200);
   WiFi.mode(WIFI_STA);
+  WiFi.setSleep(false);
   WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
   Serial.print("Connecting to Wi-Fi");
+  int wifiTries = 0;
   while (WiFi.status() != WL_CONNECTED) {
     delay(400);
     Serial.print(".");
+    wifiTries++;
+    if (wifiTries >= 35) { // Retry cleanly every ~14s instead of hanging forever
+      Serial.println("\nRetrying Wi-Fi...");
+      WiFi.disconnect(true);
+      delay(250);
+      WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+      wifiTries = 0;
+    }
   }
   Serial.println("\nConnected! ESP32-S3 IP: " + WiFi.localIP().toString());
   udp.begin(UDP_PORT_LOCAL);
@@ -309,18 +322,24 @@ void loop() {
       float vL_ref = targetV - targetW * (TRACK_WIDTH * 0.5f);
       float vR_ref = targetV + targetW * (TRACK_WIDTH * 0.5f);
 
-      // Feedforward + PI
-      const float Kff = 260.0f;
-      const float Kp  = 180.0f;
-      const float Ki  = 140.0f;
+      // Smooth Feedforward + Gentle PI (avoids bang-bang motor pulsing)
+      const float Kff = 320.0f;
+      const float Kp  = 90.0f;
+      const float Ki  = 50.0f;
 
       float errL = vL_ref - vL_meas;
       float errR = vR_ref - vR_meas;
-      intErrL = constrain(intErrL + errL * dtCtrl, -0.6f, 0.6f);
-      intErrR = constrain(intErrR + errR * dtCtrl, -0.6f, 0.6f);
+      intErrL = constrain(intErrL + errL * dtCtrl, -0.45f, 0.45f);
+      intErrR = constrain(intErrR + errR * dtCtrl, -0.45f, 0.45f);
 
       float pwmL = Kff * vL_ref + Kp * errL + Ki * intErrL;
       float pwmR = Kff * vR_ref + Kp * errR + Ki * intErrR;
+
+      // Prevent PI overshoot from stalling forward OR reverse wheels during turns
+      if (vL_ref > 0.02f && pwmL < 78.0f)   pwmL = 78.0f;
+      if (vR_ref > 0.02f && pwmR < 78.0f)   pwmR = 78.0f;
+      if (vL_ref < -0.02f && pwmL > -95.0f) pwmL = -95.0f;
+      if (vR_ref < -0.02f && pwmR > -95.0f) pwmR = -95.0f;
 
       lastPwmL = constrain(pwmL, -255.0f, 255.0f);
       lastPwmR = constrain(pwmR, -255.0f, 255.0f);

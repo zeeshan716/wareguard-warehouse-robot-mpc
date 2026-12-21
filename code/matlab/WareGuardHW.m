@@ -4,17 +4,17 @@ classdef WareGuardHW
 
     methods (Static)
         function cfg = defaultConfig()
-            cfg.esp32IP        = "192.168.2.102";
+            cfg.esp32IP        = "192.168.2.103";
             cfg.esp32Port      = 8888;
             cfg.countsPerMeter = 1200.0;
             cfg.goalDist       = 1.75;   % 1.75 m straight taped floor track
             cfg.goalTol        = 0.10;   % Stop within 10 cm of goal
             cfg.dtCtrl         = 0.20;   % 5 Hz CEP control update (s)
-            cfg.vMax           = 0.15;   % CEP Table 3 forward speed limit (m/s)
-            cfg.wMax           = 0.80;   % CEP Table 3 turn-rate limit (rad/s)
-            cfg.lookDist       = 0.40;   % Pure Pursuit lookahead on 1.75 m track (m)
+            cfg.vMax           = 0.20;   % Smooth 4WD floor speed (above stall zone)
+            cfg.wMax           = 1.60;   % 4WD skid-steer pivot turn-rate limit (rad/s)
+            cfg.lookDist       = 0.30;   % Tighter Pure Pursuit lookahead for crisp return-to-line (m)
             cfg.eThresh        = 0.06;   % Cross-track error MPC trigger |y| > 0.06 m
-            cfg.dDetect        = 0.55;   % Obstacle wake-up trigger distance (m)
+            cfg.dDetect        = 0.85;   % Early obstacle wake-up trigger distance (m)
             cfg.dStop          = 0.30;   % Last-resort Safety STOP distance (m)
             cfg.dResume        = 0.45;   % Safe resume distance after STOP (m)
             cfg.radarMaxRange  = 1.20;   % Outer ring of Ultrasonic Radar Cone (m)
@@ -94,11 +94,11 @@ classdef WareGuardHW
         end
 
         function [bestV, bestW, bestIdx] = activePredictiveMPC( ...
-                rx, ry, rTheta, vPP, wPP, obsDistM, vObsApproach, inObsZone, cfg)
+                rx, ry, rTheta, vPP, wPP, obsDistM, vObsApproach, inObsZone, lockedSide, cfg)
             % 6-Maneuver Finite-Set MPC (N = 5 steps):
-            % Actively predicts obstacle closing speed (d_dot) and steers around
-            % BOTH static and moving obstacles without stopping to wait, then merges
-            % smoothly back onto y = 0.
+            % Predicts 2.5 s ahead (dtSim = 0.50 s), commits to ONE bypass side
+            % while obstacle is in range (preventing left-right oscillation),
+            % and uses M1 (Pure Pursuit) to merge back onto y = 0 once clear.
             vM = cfg.vMax;
             wM = cfg.wMax;
 
@@ -109,44 +109,49 @@ classdef WareGuardHW
             candV(:,1) = vPP;
             candW(:,1) = wPP;
 
-            % M2: Cautious slow-down (kept only as fallback if both sides blocked)
-            candV(:,2) = 0.35 * vM;
+            % M2: Cautious slow-down (fallback only)
+            candV(:,2) = 0.50 * vM;
             candW(:,2) = wPP;
 
-            % M3: Smooth Left Bypass (+0.30..0.40 m lateral arc)
-            candV(:,3) = vM;
-            candW(:,3) = max(-wM, min(wM, [ 0.62;  0.55;  0.22;  0.00; wPP]));
+            % M3: Smooth Left Bypass (brief pivot first, then drive past)
+            candV(:,3) = [0.04; 0.12; 0.20; 0.20; 0.20];
+            candW(:,3) = max(-wM, min(wM, [ 1.40;  1.10;  0.20;  0.00; 0.00]));
 
-            % M4: Smooth Right Bypass (-0.30..0.40 m lateral arc)
-            candV(:,4) = vM;
-            candW(:,4) = max(-wM, min(wM, [-0.62; -0.55; -0.22;  0.00; wPP]));
+            % M4: Smooth Right Bypass (brief pivot first, then drive past)
+            candV(:,4) = [0.04; 0.12; 0.20; 0.20; 0.20];
+            candW(:,4) = max(-wM, min(wM, [-1.40; -1.10; -0.20;  0.00; 0.00]));
 
-            % M5: Wide Left Evasion (when obstacle is close/approaching fast)
-            candV(:,5) = vM;
-            candW(:,5) = max(-wM, min(wM, [ 0.80;  0.75;  0.35; -0.15; wPP]));
+            % M5: Sharp Tank-Pivot Left Evasion (pivots ~40 deg in place BEFORE moving forward!)
+            candV(:,5) = [0.00; 0.00; 0.16; 0.20; 0.20];
+            candW(:,5) = max(-wM, min(wM, [ 1.60;  1.60;  0.40;  0.00; 0.00]));
 
-            % M6: Wide Right Evasion
-            candV(:,6) = vM;
-            candW(:,6) = max(-wM, min(wM, [-0.80; -0.75; -0.35;  0.15; wPP]));
+            % M6: Sharp Tank-Pivot Right Evasion (pivots ~40 deg in place BEFORE moving forward!)
+            candV(:,6) = [0.00; 0.00; 0.16; 0.20; 0.20];
+            candW(:,6) = max(-wM, min(wM, [-1.60; -1.60; -0.40;  0.00; 0.00]));
 
-            % Estimate obstacle starting position straight ahead in sensor cone
             obsX0 = rx + obsDistM * cos(rTheta);
             obsY0 = ry + obsDistM * sin(rTheta);
-            uxObs = -cos(rTheta); % Approaching vector along sensor axis
+            uxObs = -cos(rTheta);
             uyObs = -sin(rTheta);
-            dtSim = 0.35;         % Rollout step duration (s)
+            dtSim = 0.50;         % 2.5 s lookahead so M1 clearly sees upcoming collisions
 
             bestCost = 1e18;
             bestIdx  = 1;
 
             for m = 1:6
+                % Lock bypass direction once committed (never flip Left <-> Right mid-dodge!)
+                if inObsZone && lockedSide > 0 && (m == 4 || m == 6)
+                    continue;
+                elseif inObsZone && lockedSide < 0 && (m == 3 || m == 5)
+                    continue;
+                end
+
                 xS = rx; yS = ry; thS = rTheta;
                 cost = 0.0;
                 minClr = 999.0;
 
-                % Slightly prefer left bypass (+y) if already on left side, or symmetric tie-break
-                if inObsZone && m == 2
-                    cost = cost + 18.0; % Strongly prefer active bypass over slowing down!
+                if inObsZone && m <= 2
+                    cost = cost + 35.0; % Strongly prefer active bypass over straight/slow
                 end
 
                 for k = 1:5
@@ -160,25 +165,28 @@ classdef WareGuardHW
                         tau = k * dtSim;
                         oxPred = obsX0 + vObsApproach * tau * uxObs;
                         oyPred = obsY0 + vObsApproach * tau * uyObs;
-                        clr = hypot(xS - oxPred, yS - oyPred) - 0.24; % car half-width + box margin
+                        clr = hypot(xS - oxPred, yS - oyPred) - 0.26;
                         if clr < minClr, minClr = clr; end
-                        if clr < 0.55
-                            cost = cost + 22.0 * ((0.55 - clr) / max(0.05, clr))^2;
+                        if clr < 0.65
+                            cost = cost + 30.0 * ((0.65 - clr) / max(0.05, clr))^2;
                         end
                     end
 
-                    % Keep inside safe corridor |y| < 0.75 m
                     if abs(yS) > 0.75
                         cost = cost + 500.0 * (abs(yS) - 0.75)^2;
                     end
 
-                    % Path tracking & forward speed reward
-                    cost = cost + 2.8 * (yS^2) + 3.5 * ((vM - vk) / vM)^2;
+                    % When obstacle is in front, don't penalize yS^2 too hard so it actually swerves!
+                    if inObsZone
+                        cost = cost + 0.4 * (yS^2) + 2.0 * ((vM - vk) / vM)^2;
+                    else
+                        cost = cost + 3.0 * (yS^2) + 3.0 * ((vM - vk) / vM)^2;
+                    end
                 end
 
-                cost = cost + 2.5 * abs(cfg.goalDist - xS);
-                if inObsZone && minClr < 0.20
-                    cost = cost + 50000.0 * (0.25 - minClr);
+                cost = cost + 2.0 * abs(cfg.goalDist - xS);
+                if inObsZone && minClr < 0.22
+                    cost = cost + 50000.0 * (0.28 - minClr);
                 end
 
                 if cost < bestCost
@@ -229,7 +237,7 @@ classdef WareGuardHW
             plot(ui.axRadar, cfg.dStop * sin(angCone), cfg.dStop * cos(angCone), ...
                 'Color', [1.0 0.15 0.15], 'LineWidth', 2.6);
             ui.hBlip = plot(ui.axRadar, NaN, NaN, 'ro', 'MarkerSize', 14, 'MarkerFaceColor', [1 0.2 0.2]);
-            ui.hRadarTxt = text(ui.axRadar, 0, Rmax * 1.08, 'CLEAR (> 0.55 m)', ...
+            ui.hRadarTxt = text(ui.axRadar, 0, Rmax * 1.08, 'CLEAR (> 0.85 m)', ...
                 'Color', [0.2 1.0 0.3], 'FontSize', 11, 'FontWeight', 'bold', 'HorizontalAlignment', 'center');
             axis(ui.axRadar, 'equal');
             xlim(ui.axRadar, [-0.95, 0.95]);
@@ -245,7 +253,7 @@ classdef WareGuardHW
             yline(ui.axDist, cfg.dStop,   'r--', 'LineWidth', 1.4);
             grid(ui.axDist, 'on'); ylim(ui.axDist, [0, 2.2]);
             xlabel(ui.axDist, 'Time (s)'); ylabel(ui.axDist, 'HC-SR04 Distance (m)');
-            title(ui.axDist, '3. Live Obstacle Distance vs. Trigger & Safety Thresholds');
+            title(ui.axDist, '3. Live Distance vs. Thresholds');
 
             % Panel 4: MPC Recalculation Count + Live Metrics
             ui.axMPC = subplot(2, 2, 4, 'Parent', ui.fig);
@@ -254,7 +262,7 @@ classdef WareGuardHW
             grid(ui.axMPC, 'on');
             legend(ui.axMPC, {'Every-Step MPC (0.2s)', 'Logged MPC Solves'}, 'Location', 'northwest');
             xlabel(ui.axMPC, 'Time (s)'); ylabel(ui.axMPC, 'Cumulative Solves');
-            ui.hMetricTitle = title(ui.axMPC, '4. MPC Recalculations (Starting...)');
+            ui.hMetricTitle = title(ui.axMPC, '4. Solves & RMSE (Starting...)');
         end
 
         function updateDashboard(ui, cfg, logT, logX, logY, logD, logObsX, logObsY, logSolves, logSteps, distM, modeFlag, manIdx)
@@ -295,7 +303,7 @@ classdef WareGuardHW
 
             rmseNow = sqrt(mean(logY.^2));
             set(ui.hMetricTitle, 'String', sprintf( ...
-                '4. Solves: %d / %d steps | RMSE: %.3f m | Min d: %.2f m', ...
+                '4. Solves: %d/%d | RMSE: %.3fm | Min d: %.2fm', ...
                 logSolves(end), logSteps(end), rmseNow, min(logD)));
 
             drawnow limitrate;
