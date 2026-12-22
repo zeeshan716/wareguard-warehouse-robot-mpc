@@ -4,10 +4,10 @@ classdef WareGuardHW
 
     methods (Static)
         function cfg = defaultConfig()
-            cfg.esp32IP        = "192.168.2.103";
+            cfg.esp32IP        = "172.16.67.119";%192.168.2.103
             cfg.esp32Port      = 8888;
             cfg.countsPerMeter = 1200.0;
-            cfg.goalDist       = 1.75;   % 1.75 m straight taped floor track
+            cfg.goalDist       = 2.5;   % 1.75 m straight taped floor track
             cfg.goalTol        = 0.10;   % Stop within 10 cm of goal
             cfg.dtCtrl         = 0.20;   % 5 Hz CEP control update (s)
             cfg.vMax           = 0.20;   % Smooth 4WD floor speed (above stall zone)
